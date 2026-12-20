@@ -1,0 +1,81 @@
+name: Build Python Runtime (Android arm64)
+
+on:
+  workflow_dispatch: # Bisa dijalankan manual lewat tombol "Run workflow" di tab Actions
+
+jobs:
+  build-python:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Siapkan tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl jq zip dpkg
+
+      - name: Buat folder kerja
+        run: |
+          mkdir -p work/debs work/out
+
+      - name: Unduh Python & dependensi dari mirror Termux (aarch64)
+        run: |
+          cd work
+          BASE_URL="https://packages.termux.dev/apt/termux-main"
+          curl -sL "$BASE_URL/dists/stable/main/binary-aarch64/Packages" -o Packages
+
+          # Fungsi helper untuk cari URL .deb terbaru dari daftar Packages
+          get_url() {
+            local pkg="$1"
+            awk -v pkg="$pkg" '
+              $0 == "Package: " pkg { found=1 }
+              found && $1 == "Filename:" { print $2; exit }
+              found && $0 == "" { found=0 }
+            ' Packages
+          }
+
+          # Daftar paket inti agar python3 & pip bisa jalan normal
+          PACKAGES="python python-pip openssl zlib libffi libsqlite libexpat ncurses readline gdbm liblzma libbz2 libcrypt"
+
+          for p in $PACKAGES; do
+            fname=$(get_url "$p")
+            if [ -n "$fname" ]; then
+              echo "Mengunduh $p -> $fname"
+              curl -sL "$BASE_URL/$fname" -o "debs/${p}.deb"
+            else
+              echo "PERINGATAN: Paket $p tidak ditemukan!"
+            fi
+          done
+
+      - name: Ekstrak semua .deb ke struktur usr/
+        run: |
+          cd work
+          for deb in debs/*.deb; do
+            echo "Mengekstrak $deb..."
+            dpkg-deb -x "$deb" out/
+          done
+
+          # Pindahkan isi data/data/com.termux/files/usr ke root folder usr/
+          if [ -d "out/data/data/com.termux/files/usr" ]; then
+            mkdir -p final/usr
+            cp -a out/data/data/com.termux/files/usr/. final/usr/
+          fi
+
+          # Rampingkan ukuran file (hapus dokumentasi & header)
+          rm -rf final/usr/share/man final/usr/share/doc final/usr/share/info final/usr/include
+
+          # Buat symlink python -> python3 jika belum ada
+          if [ -f "final/usr/bin/python3" ] && [ ! -e "final/usr/bin/python" ]; then
+            ln -s python3 final/usr/bin/python
+          fi
+
+      - name: Compress menjadi python-runtime.zip
+        run: |
+          cd work/final
+          zip -r9 ../../python-runtime.zip usr/
+          ls -lh ../../python-runtime.zip
+
+      - name: Upload hasil ke GitHub Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-runtime-arm64
+          path: python-runtime.zip
