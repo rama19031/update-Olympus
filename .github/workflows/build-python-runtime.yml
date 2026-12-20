@@ -71,24 +71,33 @@ jobs:
 
           ls -la _sysroot/usr/lib/ || true
 
-      - name: Download & build Python 3 for aarch64 Android
+      - name: Download & build Python 3 (build-python + aarch64 Android)
         run: |
           PY_VER="${{ github.event.inputs.python_version || '3.14.0' }}"
-          mkdir -p _build _stage/usr
-          cd _build
+          mkdir -p _src _build_native _build_android _stage/usr
 
-          curl -fsSL "https://www.python.org/ftp/python/${PY_VER}/Python-${PY_VER}.tgz" -o Python.tgz
-          tar -xf Python.tgz
-          cd "Python-${PY_VER}"
+          curl -fsSL "https://www.python.org/ftp/python/${PY_VER}/Python-${PY_VER}.tgz" -o _src/Python.tgz
+          tar -xf _src/Python.tgz -C _src
+          SRC_DIR="$GITHUB_WORKSPACE/_src/Python-${PY_VER}"
 
+          # 1. Build host python (x86_64) untuk --with-build-python
+          cd "$GITHUB_WORKSPACE/_build_native"
+          "$SRC_DIR/configure" --prefix="$GITHUB_WORKSPACE/_native_out"
+          make -j"$(nproc)"
+          BUILD_PY="$GITHUB_WORKSPACE/_build_native/python"
+          test -x "$BUILD_PY"
+
+          # 2. Cross-configure & build target Android (aarch64)
+          cd "$GITHUB_WORKSPACE/_build_android"
           EXTRA_LDFLAGS=""
           if [ -f "$GITHUB_WORKSPACE/_sysroot/usr/lib/libandroid-support.so" ]; then
             EXTRA_LDFLAGS="-L$GITHUB_WORKSPACE/_sysroot/usr/lib -landroid-support -Wl,-rpath,/data/data/com.termux/files/usr/lib"
           fi
 
-          ./configure \
+          "$SRC_DIR/configure" \
             --host=aarch64-linux-android \
             --build=x86_64-linux-gnu \
+            --with-build-python="$BUILD_PY" \
             --prefix=/data/data/com.termux/files/usr \
             --without-ensurepip \
             --enable-shared \
@@ -100,6 +109,7 @@ jobs:
 
       - name: Assemble usr/ tree, install pip, & verify libandroid-support.so
         run: |
+          cd "$GITHUB_WORKSPACE"
           mkdir -p usr/bin usr/lib
           cp -r _stage/data/data/com.termux/files/usr/* usr/ 2>/dev/null || cp -r _stage/* usr/
 
@@ -120,6 +130,7 @@ jobs:
 
       - name: Create python-runtime.zip
         run: |
+          cd "$GITHUB_WORKSPACE"
           zip -r9 -q python-runtime.zip usr
           ls -lh python-runtime.zip
 
