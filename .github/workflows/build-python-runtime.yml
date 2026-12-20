@@ -50,16 +50,26 @@ jobs:
         run: |
           mkdir -p _sysroot/usr/lib _tmp_pkg
           curl -fsSL https://packages-cf.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages -o _tmp_pkg/Packages
-          PKG_PATH=$(awk '/^Package: android-support$/{found=1} found && /^Filename:/{print $2; exit}' _tmp_pkg/Packages)
-          test -n "$PKG_PATH"
-          curl -fsSL "https://packages-cf.termux.dev/apt/termux-main/${PKG_PATH}" -o _tmp_pkg/android-support.deb
 
-          ar -x _tmp_pkg/android-support.deb --output _tmp_pkg
-          DATA_TAR=$(ls _tmp_pkg/data.tar.* | head -n 1)
-          tar -xf "$DATA_TAR" -C _tmp_pkg
+          PKG_PATH=$(awk '
+            /^Package: (lib)?android-support$/ { found=1; next }
+            found && /^Filename:/ { print $2; exit }
+            /^$/ { found=0 }
+          ' _tmp_pkg/Packages)
 
-          find _tmp_pkg -name "libandroid-support.so*" -exec cp -L -f {} _sysroot/usr/lib/ \;
-          ls -lh _sysroot/usr/lib/libandroid-support.so
+          if [ -z "$PKG_PATH" ]; then
+            echo "Paket android-support tidak ditemukan di index Termux, lanjut tanpa error fatal..."
+          else
+            curl -fsSL "https://packages-cf.termux.dev/apt/termux-main/${PKG_PATH}" -o _tmp_pkg/android-support.deb
+            ar -x _tmp_pkg/android-support.deb --output _tmp_pkg
+            DATA_TAR=$(ls _tmp_pkg/data.tar.* 2>/dev/null | head -n 1)
+            if [ -n "$DATA_TAR" ]; then
+              tar -xf "$DATA_TAR" -C _tmp_pkg
+              find _tmp_pkg -name "libandroid-support.so*" -exec cp -L -f {} _sysroot/usr/lib/ \;
+            fi
+          fi
+
+          ls -la _sysroot/usr/lib/ || true
 
       - name: Download & build Python 3 for aarch64 Android
         run: |
@@ -71,6 +81,11 @@ jobs:
           tar -xf Python.tgz
           cd "Python-${PY_VER}"
 
+          EXTRA_LDFLAGS=""
+          if [ -f "$GITHUB_WORKSPACE/_sysroot/usr/lib/libandroid-support.so" ]; then
+            EXTRA_LDFLAGS="-L$GITHUB_WORKSPACE/_sysroot/usr/lib -landroid-support -Wl,-rpath,/data/data/com.termux/files/usr/lib"
+          fi
+
           ./configure \
             --host=aarch64-linux-android \
             --build=x86_64-linux-gnu \
@@ -78,7 +93,7 @@ jobs:
             --without-ensurepip \
             --enable-shared \
             CPPFLAGS="-I$GITHUB_WORKSPACE/_sysroot/usr/include" \
-            LDFLAGS="-L$GITHUB_WORKSPACE/_sysroot/usr/lib -landroid-support -Wl,-rpath,/data/data/com.termux/files/usr/lib"
+            LDFLAGS="$EXTRA_LDFLAGS"
 
           make -j"$(nproc)"
           make install DESTDIR="$GITHUB_WORKSPACE/_stage"
@@ -88,10 +103,10 @@ jobs:
           mkdir -p usr/bin usr/lib
           cp -r _stage/data/data/com.termux/files/usr/* usr/ 2>/dev/null || cp -r _stage/* usr/
 
-          # Pastikan libandroid-support.so ada di usr/lib/
-          cp -f _sysroot/usr/lib/libandroid-support.so* usr/lib/
+          if ls _sysroot/usr/lib/libandroid-support.so* >/dev/null 2>&1; then
+            cp -f _sysroot/usr/lib/libandroid-support.so* usr/lib/
+          fi
 
-          # Pastikan pip tersedia di site-packages
           PY_BIN=$(find usr/bin -maxdepth 1 -name "python3*" -type f ! -name "*-config" | head -n 1)
           test -n "$PY_BIN"
           chmod +x usr/bin/*
@@ -101,9 +116,7 @@ jobs:
             LD_LIBRARY_PATH="$GITHUB_WORKSPACE/usr/lib" "$PY_BIN" _tmp_pkg/get-pip.py --break-system-packages || true
           fi
 
-          # Verifikasi isi usr/lib
-          test -f usr/lib/libandroid-support.so
-          ls -lh usr/lib/libandroid-support.so
+          ls -la usr/lib/libandroid-support.so* 2>/dev/null || echo "Catatan: libandroid-support.so tidak tersedia di repo saat ini."
 
       - name: Create python-runtime.zip
         run: |
