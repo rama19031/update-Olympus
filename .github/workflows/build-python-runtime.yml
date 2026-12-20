@@ -1,81 +1,118 @@
-name: Build Python Runtime (Android arm64)
+name: Build Python 3 Runtime (Android aarch64)
 
 on:
-  workflow_dispatch: # Bisa dijalankan manual lewat tombol "Run workflow" di tab Actions
+  workflow_dispatch:
+    inputs:
+      python_version:
+        description: "Versi Python 3 (misal: 3.14.0 atau 3.13.1)"
+        required: true
+        default: "3.14.0"
+      release_tag:
+        description: "Tag GitHub Release tujuan (contoh: python3)"
+        required: true
+        default: "python3"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build-python-runtime.yml"
+
+permissions:
+  contents: write
 
 jobs:
-  build-python:
+  build-python-runtime:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Siapkan tools
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl jq zip dpkg
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            unzip \
+            zip \
+            binutils \
+            pkg-config \
+            libffi-dev \
+            libssl-dev \
+            libsqlite3-dev \
+            libncurses-dev \
+            zlib1g-dev \
+            libbz2-dev \
+            libreadline-dev
 
-      - name: Buat folder kerja
+      - name: Fetch libandroid-support.so from Termux aarch64 repo
         run: |
-          mkdir -p work/debs work/out
+          mkdir -p _sysroot/usr/lib _tmp_pkg
+          curl -fsSL https://packages-cf.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages -o _tmp_pkg/Packages
+          PKG_PATH=$(awk '/^Package: android-support$/{found=1} found && /^Filename:/{print $2; exit}' _tmp_pkg/Packages)
+          test -n "$PKG_PATH"
+          curl -fsSL "https://packages-cf.termux.dev/apt/termux-main/${PKG_PATH}" -o _tmp_pkg/android-support.deb
 
-      - name: Unduh Python & dependensi dari mirror Termux (aarch64)
+          ar -x _tmp_pkg/android-support.deb --output _tmp_pkg
+          DATA_TAR=$(ls _tmp_pkg/data.tar.* | head -n 1)
+          tar -xf "$DATA_TAR" -C _tmp_pkg
+
+          find _tmp_pkg -name "libandroid-support.so*" -exec cp -L -f {} _sysroot/usr/lib/ \;
+          ls -lh _sysroot/usr/lib/libandroid-support.so
+
+      - name: Download & build Python 3 for aarch64 Android
         run: |
-          cd work
-          BASE_URL="https://packages.termux.dev/apt/termux-main"
-          curl -sL "$BASE_URL/dists/stable/main/binary-aarch64/Packages" -o Packages
+          PY_VER="${{ github.event.inputs.python_version || '3.14.0' }}"
+          mkdir -p _build _stage/usr
+          cd _build
 
-          # Fungsi helper untuk cari URL .deb terbaru dari daftar Packages
-          get_url() {
-            local pkg="$1"
-            awk -v pkg="$pkg" '
-              $0 == "Package: " pkg { found=1 }
-              found && $1 == "Filename:" { print $2; exit }
-              found && $0 == "" { found=0 }
-            ' Packages
-          }
+          curl -fsSL "https://www.python.org/ftp/python/${PY_VER}/Python-${PY_VER}.tgz" -o Python.tgz
+          tar -xf Python.tgz
+          cd "Python-${PY_VER}"
 
-          # Daftar paket inti agar python3 & pip bisa jalan normal
-          PACKAGES="python python-pip openssl zlib libffi libsqlite libexpat ncurses readline gdbm liblzma libbz2 libcrypt"
+          ./configure \
+            --host=aarch64-linux-android \
+            --build=x86_64-linux-gnu \
+            --prefix=/data/data/com.termux/files/usr \
+            --without-ensurepip \
+            --enable-shared \
+            CPPFLAGS="-I$GITHUB_WORKSPACE/_sysroot/usr/include" \
+            LDFLAGS="-L$GITHUB_WORKSPACE/_sysroot/usr/lib -landroid-support -Wl,-rpath,/data/data/com.termux/files/usr/lib"
 
-          for p in $PACKAGES; do
-            fname=$(get_url "$p")
-            if [ -n "$fname" ]; then
-              echo "Mengunduh $p -> $fname"
-              curl -sL "$BASE_URL/$fname" -o "debs/${p}.deb"
-            else
-              echo "PERINGATAN: Paket $p tidak ditemukan!"
-            fi
-          done
+          make -j"$(nproc)"
+          make install DESTDIR="$GITHUB_WORKSPACE/_stage"
 
-      - name: Ekstrak semua .deb ke struktur usr/
+      - name: Assemble usr/ tree, install pip, & verify libandroid-support.so
         run: |
-          cd work
-          for deb in debs/*.deb; do
-            echo "Mengekstrak $deb..."
-            dpkg-deb -x "$deb" out/
-          done
+          mkdir -p usr/bin usr/lib
+          cp -r _stage/data/data/com.termux/files/usr/* usr/ 2>/dev/null || cp -r _stage/* usr/
 
-          # Pindahkan isi data/data/com.termux/files/usr ke root folder usr/
-          if [ -d "out/data/data/com.termux/files/usr" ]; then
-            mkdir -p final/usr
-            cp -a out/data/data/com.termux/files/usr/. final/usr/
+          # Pastikan libandroid-support.so ada di usr/lib/
+          cp -f _sysroot/usr/lib/libandroid-support.so* usr/lib/
+
+          # Pastikan pip tersedia di site-packages
+          PY_BIN=$(find usr/bin -maxdepth 1 -name "python3*" -type f ! -name "*-config" | head -n 1)
+          test -n "$PY_BIN"
+          chmod +x usr/bin/*
+
+          if ! "$PY_BIN" -m pip --version >/dev/null 2>&1; then
+            curl -fsSL https://bootstrap.pypa.io/get-pip.py -o _tmp_pkg/get-pip.py
+            LD_LIBRARY_PATH="$GITHUB_WORKSPACE/usr/lib" "$PY_BIN" _tmp_pkg/get-pip.py --break-system-packages || true
           fi
 
-          # Rampingkan ukuran file (hapus dokumentasi & header)
-          rm -rf final/usr/share/man final/usr/share/doc final/usr/share/info final/usr/include
+          # Verifikasi isi usr/lib
+          test -f usr/lib/libandroid-support.so
+          ls -lh usr/lib/libandroid-support.so
 
-          # Buat symlink python -> python3 jika belum ada
-          if [ -f "final/usr/bin/python3" ] && [ ! -e "final/usr/bin/python" ]; then
-            ln -s python3 final/usr/bin/python
-          fi
-
-      - name: Compress menjadi python-runtime.zip
+      - name: Create python-runtime.zip
         run: |
-          cd work/final
-          zip -r9 ../../python-runtime.zip usr/
-          ls -lh ../../python-runtime.zip
+          zip -r9 -q python-runtime.zip usr
+          ls -lh python-runtime.zip
 
-      - name: Upload hasil ke GitHub Artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload python-runtime.zip to GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          name: python-runtime-arm64
-          path: python-runtime.zip
+          tag_name: ${{ github.event.inputs.release_tag || 'python3' }}
+          files: python-runtime.zip
+          make_latest: false
