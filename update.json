@@ -1,6 +1,6 @@
 {
-  "versionCode": 23,
-  "versionName": "2.3",
+  "versionCode": 24,
+  "versionName": "2.4",
   "changelog": "• Fitur Edit Port kapan saja (ketuk kotak Address)\n• Tombol WakeLock ON/OFF langsung di notifikasi\n• Pop-up pemberitahuan update otomatis",
   "downloadUrl": "https://github.com/rama19031/nodejs/releases/latest"
 }
