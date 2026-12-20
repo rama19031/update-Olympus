@@ -1,142 +1,396 @@
-name: Build Python 3 Runtime (Android aarch64)
+name: Build Python Android Runtime
 
 on:
   workflow_dispatch:
-    inputs:
-      python_version:
-        description: "Versi Python 3 (misal: 3.14.0 atau 3.13.1)"
-        required: true
-        default: "3.14.0"
-      release_tag:
-        description: "Tag GitHub Release tujuan (contoh: python3)"
-        required: true
-        default: "python3"
   push:
-    branches:
-      - main
     paths:
       - ".github/workflows/build-python-runtime.yml"
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.14.0"
+  ANDROID_API: "26" # Android 8.0+; bisa diturunkan ke "24" bila perlu
+  APP_PREFIX: "/data/user/0/com.olympusnodejs/files/usr"
+  WORK_DIR: "${{ github.workspace }}/_work"
 
 jobs:
   build-python-runtime:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build & packaging tools
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            curl \
-            unzip \
-            zip \
-            binutils \
-            pkg-config \
-            libffi-dev \
-            libssl-dev \
-            libsqlite3-dev \
-            libncurses-dev \
-            zlib1g-dev \
-            libbz2-dev \
-            libreadline-dev
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config autoconf automake libtool \
+            make cmake patchelf curl ca-certificates jq perl \
+            tar xz-utils unzip file \
+            zlib1g-dev libssl-dev libffi-dev libbz2-dev liblzma-dev \
+            libsqlite3-dev libreadline-dev libncursesw5-dev uuid-dev
 
-      - name: Fetch libandroid-support.so from Termux aarch64 repo
+      - name: Detect Android NDK & prepare directories
         run: |
-          mkdir -p _sysroot/usr/lib _tmp_pkg
-          curl -fsSL https://packages-cf.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages -o _tmp_pkg/Packages
+          set -euo pipefail
 
-          PKG_PATH=$(awk '
-            /^Package: (lib)?android-support$/ { found=1; next }
-            found && /^Filename:/ { print $2; exit }
-            /^$/ { found=0 }
-          ' _tmp_pkg/Packages)
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
 
-          if [ -z "$PKG_PATH" ]; then
-            echo "Paket android-support tidak ditemukan di index Termux, lanjut tanpa error fatal..."
-          else
-            curl -fsSL "https://packages-cf.termux.dev/apt/termux-main/${PKG_PATH}" -o _tmp_pkg/android-support.deb
-            ar -x _tmp_pkg/android-support.deb --output _tmp_pkg
-            DATA_TAR=$(ls _tmp_pkg/data.tar.* 2>/dev/null | head -n 1)
-            if [ -n "$DATA_TAR" ]; then
-              tar -xf "$DATA_TAR" -C _tmp_pkg
-              find _tmp_pkg -name "libandroid-support.so*" -exec cp -L -f {} _sysroot/usr/lib/ \;
+          if [ -z "$NDK" ] || [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+              LATEST_NDK="$("$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list | grep -oE 'ndk;[0-9.]+' | sort -Vu | tail -n1)"
+              yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "$LATEST_NDK" > /dev/null
+              NDK="$ANDROID_HOME/ndk/${LATEST_NDK#ndk;}"
             fi
           fi
 
-          ls -la _sysroot/usr/lib/ || true
-
-      - name: Download & build Python 3 (build-python + aarch64 Android)
-        run: |
-          PY_VER="${{ github.event.inputs.python_version || '3.14.0' }}"
-          mkdir -p _src _build_native _build_android _stage/usr
-
-          curl -fsSL "https://www.python.org/ftp/python/${PY_VER}/Python-${PY_VER}.tgz" -o _src/Python.tgz
-          tar -xf _src/Python.tgz -C _src
-          SRC_DIR="$GITHUB_WORKSPACE/_src/Python-${PY_VER}"
-
-          # 1. Build host python (x86_64) untuk --with-build-python
-          cd "$GITHUB_WORKSPACE/_build_native"
-          "$SRC_DIR/configure" --prefix="$GITHUB_WORKSPACE/_native_out"
-          make -j"$(nproc)"
-          BUILD_PY="$GITHUB_WORKSPACE/_build_native/python"
-          test -x "$BUILD_PY"
-
-          # 2. Cross-configure & build target Android (aarch64)
-          cd "$GITHUB_WORKSPACE/_build_android"
-          EXTRA_LDFLAGS=""
-          if [ -f "$GITHUB_WORKSPACE/_sysroot/usr/lib/libandroid-support.so" ]; then
-            EXTRA_LDFLAGS="-L$GITHUB_WORKSPACE/_sysroot/usr/lib -landroid-support -Wl,-rpath,/data/data/com.termux/files/usr/lib"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          CLANG="$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang"
+          if [ ! -x "$CLANG" ]; then
+            echo "::error::Compiler Android tidak ditemukan: $CLANG"
+            exit 1
           fi
 
-          "$SRC_DIR/configure" \
-            --host=aarch64-linux-android \
-            --build=x86_64-linux-gnu \
-            --with-build-python="$BUILD_PY" \
-            --prefix=/data/data/com.termux/files/usr \
-            --without-ensurepip \
+          SRC="$WORK_DIR/src"
+          DEPS="$WORK_DIR/deps"
+          STAGE="$WORK_DIR/stage"
+          HOST_PREFIX="$WORK_DIR/host-python"
+          mkdir -p "$SRC/python" "$SRC/zlib" "$SRC/openssl" "$SRC/libffi" \
+                   "$DEPS" "$STAGE" "$HOST_PREFIX" "$WORK_DIR/bin"
+
+          {
+            echo "NDK=$NDK"
+            echo "TOOLCHAIN=$TOOLCHAIN"
+            echo "SRC=$SRC"
+            echo "DEPS=$DEPS"
+            echo "STAGE=$STAGE"
+            echo "HOST_PREFIX=$HOST_PREFIX"
+          } >> "$GITHUB_ENV"
+
+          echo "Using NDK: $NDK"
+          "$CLANG" --version | head -n1
+
+      - name: Download sources (Python, zlib, OpenSSL 3.x, libffi)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          GH_AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json")
+
+          echo "Downloading Python ${PYTHON_VERSION}..."
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tar.xz" \
+            -o "$WORK_DIR/python.tar.xz"
+          tar -xf "$WORK_DIR/python.tar.xz" -C "$SRC/python" --strip-components=1
+
+          echo "Downloading latest stable zlib..."
+          ZLIB_URL="$(curl -fsSL --retry 3 "${GH_AUTH[@]}" \
+            "https://api.github.com/repos/madler/zlib/releases/latest" \
+            | jq -r '([.assets[]? | select(.name | test("^zlib-[0-9.]+\\.tar\\.gz$")) | .browser_download_url] | first) // .tarball_url')"
+          [ -n "$ZLIB_URL" ] && [ "$ZLIB_URL" != "null" ]
+          curl -fsSL --retry 3 --retry-delay 2 "$ZLIB_URL" -o "$WORK_DIR/zlib.tar.gz"
+          tar -xf "$WORK_DIR/zlib.tar.gz" -C "$SRC/zlib" --strip-components=1
+
+          echo "Downloading latest stable OpenSSL 3.x..."
+          OPENSSL_URL="$(curl -fsSL --retry 3 "${GH_AUTH[@]}" \
+            "https://api.github.com/repos/openssl/openssl/releases?per_page=30" \
+            | jq -r '[.[] | select((.prerelease | not) and (.tag_name | test("^openssl-3\\."))) | .assets[]? | select(.name | test("^openssl-3\\.[0-9.]+\\.tar\\.gz$")) | .browser_download_url] | first')"
+          [ -n "$OPENSSL_URL" ] && [ "$OPENSSL_URL" != "null" ]
+          curl -fsSL --retry 3 --retry-delay 2 "$OPENSSL_URL" -o "$WORK_DIR/openssl.tar.gz"
+          tar -xf "$WORK_DIR/openssl.tar.gz" -C "$SRC/openssl" --strip-components=1
+
+          echo "Downloading latest stable libffi..."
+          LIBFFI_URL="$(curl -fsSL --retry 3 "${GH_AUTH[@]}" \
+            "https://api.github.com/repos/libffi/libffi/releases/latest" \
+            | jq -r '([.assets[]? | select(.name | test("^libffi-[0-9.]+\\.tar\\.gz$")) | .browser_download_url] | first) // .tarball_url')"
+          [ -n "$LIBFFI_URL" ] && [ "$LIBFFI_URL" != "null" ]
+          curl -fsSL --retry 3 --retry-delay 2 "$LIBFFI_URL" -o "$WORK_DIR/libffi.tar.gz"
+          tar -xf "$WORK_DIR/libffi.tar.gz" -C "$SRC/libffi" --strip-components=1
+
+      - name: Build native host Python (${{ env.PYTHON_VERSION }})
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK_DIR/build-host"
+          cd "$WORK_DIR/build-host"
+          "$SRC/python/configure" \
+            --prefix="$HOST_PREFIX" \
+            --with-ensurepip=install \
+            --disable-test-modules
+          make -j"$(nproc)"
+          make install
+          "$HOST_PREFIX/bin/python3" --version
+
+      - name: Cross-compile static zlib for Android arm64
+        run: |
+          set -euo pipefail
+          cd "$SRC/zlib"
+          CC="$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang" \
+          AR="$TOOLCHAIN/bin/llvm-ar" \
+          RANLIB="$TOOLCHAIN/bin/llvm-ranlib" \
+          CHOST="aarch64-linux-android" \
+          CFLAGS="-O2 -fPIC" \
+            ./configure --prefix="$DEPS" --static
+          make -j"$(nproc)"
+          make install
+          test -f "$DEPS/lib/libz.a"
+
+      - name: Cross-compile static OpenSSL 3.x for Android arm64
+        run: |
+          set -euo pipefail
+          cd "$SRC/openssl"
+          export ANDROID_NDK_ROOT="$NDK"
+          export ANDROID_NDK_HOME="$NDK"
+          export PATH="$TOOLCHAIN/bin:$PATH"
+          unset CC CXX AS LD AR RANLIB NM STRIP CFLAGS CPPFLAGS CXXFLAGS LDFLAGS
+
+          ./Configure android-arm64 \
+            -D__ANDROID_API__="${ANDROID_API}" \
+            no-shared no-tests no-ui-console \
+            --prefix="$DEPS" \
+            --openssldir="$DEPS/ssl" \
+            --libdir=lib \
+            -fPIC
+          make -j"$(nproc)" build_libs
+          make install_dev
+          test -f "$DEPS/lib/libssl.a"
+          test -f "$DEPS/lib/libcrypto.a"
+
+      - name: Cross-compile static libffi for Android arm64
+        run: |
+          set -euo pipefail
+          cd "$SRC/libffi"
+          if [ ! -f ./configure ]; then
+            ./autogen.sh
+          fi
+          CC="$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang" \
+          CXX="$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang++" \
+          AR="$TOOLCHAIN/bin/llvm-ar" \
+          RANLIB="$TOOLCHAIN/bin/llvm-ranlib" \
+          LD="$TOOLCHAIN/bin/ld.lld" \
+          NM="$TOOLCHAIN/bin/llvm-nm" \
+          STRIP="$TOOLCHAIN/bin/llvm-strip" \
+          CFLAGS="-O2 -fPIC" \
+            ./configure \
+              --host="aarch64-linux-android" \
+              --prefix="$DEPS" \
+              --disable-shared \
+              --enable-static \
+              --disable-docs \
+              --disable-multi-os-directory
+          make -j"$(nproc)"
+          make install
+          test -f "$DEPS/lib/libffi.a"
+
+      - name: Cross-compile Python for Android arm64
+        run: |
+          set -euo pipefail
+
+          cat > "$WORK_DIR/bin/pkg-config-static" <<'EOF'
+          #!/usr/bin/env bash
+          exec pkg-config --static "$@"
+          EOF
+          chmod +x "$WORK_DIR/bin/pkg-config-static"
+
+          export CC="$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang"
+          export CXX="$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang++"
+          export AR="$TOOLCHAIN/bin/llvm-ar"
+          export AS="$CC"
+          export LD="$TOOLCHAIN/bin/ld.lld"
+          export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+          export NM="$TOOLCHAIN/bin/llvm-nm"
+          export STRIP="$TOOLCHAIN/bin/llvm-strip"
+          export READELF="$TOOLCHAIN/bin/llvm-readelf"
+
+          export PKG_CONFIG="$WORK_DIR/bin/pkg-config-static"
+          export PKG_CONFIG_LIBDIR="$DEPS/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$DEPS/lib/pkgconfig"
+          export PKG_CONFIG_SYSROOT_DIR=""
+
+          export CFLAGS="-O2 -fPIC"
+          export CPPFLAGS="-I$DEPS/include -D__ANDROID_API__=${ANDROID_API}"
+          export LDFLAGS="-L$DEPS/lib"
+
+          mkdir -p "$WORK_DIR/build-android"
+          cd "$WORK_DIR/build-android"
+
+          "$SRC/python/configure" \
+            --host="aarch64-linux-android" \
+            --build="$(gcc -dumpmachine)" \
+            --prefix="$APP_PREFIX" \
+            --with-build-python="$HOST_PREFIX/bin/python3" \
+            --with-openssl="$DEPS" \
+            --with-openssl-rpath=no \
+            --with-ensurepip=no \
             --enable-shared \
-            CPPFLAGS="-I$GITHUB_WORKSPACE/_sysroot/usr/include" \
-            LDFLAGS="$EXTRA_LDFLAGS"
+            --without-static-libpython \
+            --disable-test-modules \
+            ac_cv_file__dev_ptmx=yes \
+            ac_cv_file__dev_ptc=no \
+            ac_cv_func_getaddrinfo=yes \
+            ac_cv_buggy_getaddrinfo=no
 
           make -j"$(nproc)"
-          make install DESTDIR="$GITHUB_WORKSPACE/_stage"
+          make install DESTDIR="$STAGE"
 
-      - name: Assemble usr/ tree, install pip, & verify libandroid-support.so
+      - name: Bundle pip, CA certificates, strip & patch RUNPATH
         run: |
-          cd "$GITHUB_WORKSPACE"
-          mkdir -p usr/bin usr/lib
-          cp -r _stage/data/data/com.termux/files/usr/* usr/ 2>/dev/null || cp -r _stage/* usr/
+          set -euo pipefail
+          shopt -s nullglob
 
-          if ls _sysroot/usr/lib/libandroid-support.so* >/dev/null 2>&1; then
-            cp -f _sysroot/usr/lib/libandroid-support.so* usr/lib/
+          PREFIX_DIR="$STAGE${APP_PREFIX}"
+          LIB_DIR="$PREFIX_DIR/lib"
+          PY_MAJMIN="${PYTHON_VERSION%.*}"
+          SITE_PACKAGES="$LIB_DIR/python${PY_MAJMIN}/site-packages"
+          STRIP="$TOOLCHAIN/bin/llvm-strip"
+          READELF="$TOOLCHAIN/bin/llvm-readelf"
+
+          # 1. Instal pip (pakai wheel bawaan ensurepip bila ada)
+          mkdir -p "$SITE_PACKAGES"
+          PIP_WHL="$(ls "$SRC/python/Lib/ensurepip/_bundled"/pip-*.whl 2>/dev/null | head -n1 || true)"
+          if [ -n "$PIP_WHL" ]; then
+            echo "Installing bundled pip wheel: $PIP_WHL"
+            "$HOST_PREFIX/bin/python3" -m pip install \
+              --no-index --no-deps --no-compile --upgrade \
+              --target="$SITE_PACKAGES" "$PIP_WHL"
+          else
+            echo "Bundled pip wheel not found; fetching pure-Python pip..."
+            "$HOST_PREFIX/bin/python3" -m pip install \
+              --only-binary=:all: --no-deps --no-compile --upgrade \
+              --target="$SITE_PACKAGES" pip
           fi
 
-          PY_BIN=$(find usr/bin -maxdepth 1 -name "python3*" -type f ! -name "*-config" | head -n 1)
-          test -n "$PY_BIN"
-          chmod +x usr/bin/*
+          cat > "$PREFIX_DIR/bin/pip3" <<EOF
+          #!${APP_PREFIX}/bin/python3
+          import sys
+          from pip._internal.cli.main import main
+          if __name__ == "__main__":
+              sys.exit(main())
+          EOF
+          chmod 755 "$PREFIX_DIR/bin/pip3"
+          cp "$PREFIX_DIR/bin/pip3" "$PREFIX_DIR/bin/pip"
 
-          if ! "$PY_BIN" -m pip --version >/dev/null 2>&1; then
-            curl -fsSL https://bootstrap.pypa.io/get-pip.py -o _tmp_pkg/get-pip.py
-            LD_LIBRARY_PATH="$GITHUB_WORKSPACE/usr/lib" "$PY_BIN" _tmp_pkg/get-pip.py --break-system-packages || true
+          # 2. Sertakan CA bundle (untuk SSL_CERT_FILE bila skrip memakai urllib/requests)
+          mkdir -p "$PREFIX_DIR/etc/ssl/certs"
+          cp /etc/ssl/certs/ca-certificates.crt "$PREFIX_DIR/etc/ssl/certs/ca-certificates.crt"
+
+          # 3. Normalisasi libpython3.x.so.1.0 -> file reguler libpython3.x.so
+          PY_SO_FULL="$LIB_DIR/libpython${PY_MAJMIN}.so.1.0"
+          PY_SO="$LIB_DIR/libpython${PY_MAJMIN}.so"
+          if [ -f "$PY_SO_FULL" ] && [ ! -L "$PY_SO_FULL" ]; then
+            rm -f "$PY_SO"
+            mv "$PY_SO_FULL" "$PY_SO"
+            "$STRIP" --strip-unneeded "$PY_SO" || true
+            patchelf --set-soname "libpython${PY_MAJMIN}.so" "$PY_SO"
+          elif [ -f "$PY_SO" ]; then
+            "$STRIP" --strip-unneeded "$PY_SO" || true
           fi
 
-          ls -la usr/lib/libandroid-support.so* 2>/dev/null || echo "Catatan: libandroid-support.so tidak tersedia di repo saat ini."
+          if [ -f "$PY_SO" ]; then
+            patchelf --set-rpath '$ORIGIN' "$PY_SO"
+          fi
 
-      - name: Create python-runtime.zip
+          # 4. Strip + patch binary di bin/
+          for f in "$PREFIX_DIR/bin/"*; do
+            if [ -f "$f" ] && [ ! -L "$f" ] && file "$f" | grep -q "ELF"; then
+              "$STRIP" --strip-unneeded "$f" || true
+              if "$READELF" -d "$f" | grep -q "libpython${PY_MAJMIN}.so.1.0"; then
+                patchelf --replace-needed "libpython${PY_MAJMIN}.so.1.0" "libpython${PY_MAJMIN}.so" "$f"
+              fi
+              patchelf --set-rpath '$ORIGIN/../lib' "$f"
+            fi
+          done
+
+          # 5. Strip + patch modul C di lib-dynload/
+          for f in "$LIB_DIR/python${PY_MAJMIN}/lib-dynload/"*.so; do
+            if [ -f "$f" ] && [ ! -L "$f" ]; then
+              "$STRIP" --strip-unneeded "$f" || true
+              if "$READELF" -d "$f" | grep -q "libpython${PY_MAJMIN}.so.1.0"; then
+                patchelf --replace-needed "libpython${PY_MAJMIN}.so.1.0" "libpython${PY_MAJMIN}.so" "$f"
+              fi
+              patchelf --set-rpath '$ORIGIN/../..' "$f"
+            fi
+          done
+
+      - name: Verify ELF architecture, required modules & .so dependencies
         run: |
-          cd "$GITHUB_WORKSPACE"
-          zip -r9 -q python-runtime.zip usr
-          ls -lh python-runtime.zip
+          set -euo pipefail
+          shopt -s nullglob
 
-      - name: Upload python-runtime.zip to GitHub Release
-        uses: softprops/action-gh-release@v2
+          PREFIX_DIR="$STAGE${APP_PREFIX}"
+          LIB_DIR="$PREFIX_DIR/lib"
+          PY_MAJMIN="${PYTHON_VERSION%.*}"
+          READELF="$TOOLCHAIN/bin/llvm-readelf"
+
+          PY_BIN="$PREFIX_DIR/bin/python${PY_MAJMIN}"
+          echo "Binary info:"
+          file "$PY_BIN"
+          file "$PY_BIN" | grep -q "ARM aarch64"
+
+          echo "Checking required stdlib C modules & pip..."
+          for mod in _ssl _hashlib _ctypes zlib; do
+            if ! compgen -G "$LIB_DIR/python${PY_MAJMIN}/lib-dynload/${mod}*.so" > /dev/null; then
+              echo "::error::Modul wajib '${mod}' gagal terkompilasi!"
+              exit 1
+            fi
+          done
+          test -f "$LIB_DIR/python${PY_MAJMIN}/site-packages/pip/__init__.py"
+
+          echo "Checking DT_NEEDED & RUNPATH for all ELF files..."
+          MISSING=0
+          CHECK_FILES=("$PY_BIN" "$LIB_DIR/libpython${PY_MAJMIN}.so" "$LIB_DIR/python${PY_MAJMIN}/lib-dynload/"*.so)
+          for f in "${CHECK_FILES[@]}"; do
+            [ -f "$f" ] || continue
+            echo "--- $(basename "$f") ---"
+            "$READELF" -d "$f" | grep -E "NEEDED|RUNPATH|RPATH|SONAME" || true
+
+            if "$READELF" -d "$f" | grep -q "libandroid-support.so"; then
+              echo "::error::$f masih membutuhkan libandroid-support.so!"
+              MISSING=1
+            fi
+
+            while IFS= read -r lib; do
+              case "$lib" in
+                libc.so|libm.so|libdl.so|liblog.so|libandroid.so|libz.so)
+                  ;;
+                *)
+                  if [ ! -f "$LIB_DIR/$lib" ]; then
+                    echo "::error::Library '$lib' dibutuhkan oleh '$f' tetapi tidak ada di $LIB_DIR"
+                    MISSING=1
+                  fi
+                  ;;
+              esac
+            done < <("$READELF" -d "$f" | sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p')
+          done
+
+          if [ "$MISSING" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Semua verifikasi ELF dan modul berhasil."
+
+      - name: Package runtime archive
+        run: |
+          set -euo pipefail
+          PREFIX_DIR="$STAGE${APP_PREFIX}"
+          OUT_DIR="$GITHUB_WORKSPACE/dist"
+          ARCHIVE_NAME="python-${PYTHON_VERSION}-aarch64-android.tar.gz"
+          mkdir -p "$OUT_DIR"
+
+          tar -C "$(dirname "$PREFIX_DIR")" -czf "$OUT_DIR/$ARCHIVE_NAME" "$(basename "$PREFIX_DIR")"
+          (cd "$OUT_DIR" && sha256sum "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256")
+          ls -lh "$OUT_DIR"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ github.event.inputs.release_tag || 'python3' }}
-          files: python-runtime.zip
-          make_latest: false
+          name: python-${{ env.PYTHON_VERSION }}-aarch64-android
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
